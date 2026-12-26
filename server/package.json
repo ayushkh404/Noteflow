@@ -1,196 +1,22 @@
 
-/**
- * NoteFlow Email Service
- * Uses Resend HTTPS API instead of Gmail SMTP.
- */
-
-const RESEND_API_URL = 'https://api.resend.com/emails';
-const RESEND_FROM = 'NoteFlow <onboarding@resend.dev>';
-
-function isSmtpConfigured() {
-  return Boolean(process.env.RESEND_API_KEY?.trim());
-}
-
-/**
- * Escape HTML special characters.
- */
-function escapeHtml(text) {
-  return String(text)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-/**
- * Build NoteFlow OTP email.
- */
-function buildOtpEmailHtml({
-  recipientName,
-  otp,
-  heading,
-  intro,
-  badgeLabel
-}) {
-  const safeName = recipientName
-    ? escapeHtml(recipientName)
-    : 'there';
-
-  const spacedOtp = otp.split('').join('&nbsp;&nbsp;');
-
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${escapeHtml(heading)}</title>
-</head>
-<body style="margin:0;padding:32px 16px;background:#040712;font-family:Arial,sans-serif;color:#f1f5f9;">
-  <table width="100%" cellspacing="0" cellpadding="0"
-    style="max-width:520px;margin:auto;background:#0f172a;border:1px solid #1e293b;border-radius:18px;overflow:hidden;">
-
-    <tr>
-      <td style="padding:28px;background:linear-gradient(135deg,#1e3a8a,#4c1d95);text-align:center;">
-        <div style="font-size:24px;font-weight:bold;color:white;">NoteFlow</div>
-        <div style="font-size:11px;color:#c7d2fe;margin-top:10px;">
-          ${escapeHtml(badgeLabel)}
-        </div>
-      </td>
-    </tr>
-
-    <tr>
-      <td style="padding:32px;">
-        <h2 style="color:white;">${escapeHtml(heading)}</h2>
-
-        <p style="color:#cbd5e1;">Hi ${safeName},</p>
-
-        <p style="color:#cbd5e1;line-height:1.6;">
-          ${escapeHtml(intro)}
-        </p>
-
-        <table width="100%" cellspacing="0" cellpadding="0"
-          style="background:#070c1c;border:1px solid #3b82f6;border-radius:14px;margin:24px 0;">
-          <tr>
-            <td align="center" style="padding:24px;">
-              <div style="color:#93c5fd;font-size:12px;margin-bottom:12px;">
-                ONE-TIME VERIFICATION CODE
-              </div>
-
-              <div style="font-size:32px;font-weight:bold;letter-spacing:4px;color:white;font-family:monospace;">
-                ${spacedOtp}
-              </div>
-
-              <p style="color:#94a3b8;font-size:13px;">
-                Expires in <strong>5 minutes</strong>
-              </p>
-            </td>
-          </tr>
-        </table>
-
-        <div style="padding:14px;background:#35151c;border-radius:10px;color:#fecaca;font-size:13px;line-height:1.5;">
-          <strong>Security Notice:</strong>
-          Never share this OTP with anyone.
-          NoteFlow will never ask you for this code.
-        </div>
-      </td>
-    </tr>
-
-    <tr>
-      <td style="padding:20px;text-align:center;background:#090e1f;color:#64748b;font-size:12px;">
-        If you didn't request this email, ignore it.<br>
-        &copy; ${new Date().getFullYear()} NoteFlow - Personal Notes Manager
-      </td>
-    </tr>
-
-  </table>
-</body>
-</html>`;
-}
-
-/**
- * Send email using Resend HTTPS API.
- */
-async function sendEmail({ to, subject, text, html }) {
-  const apiKey = process.env.RESEND_API_KEY?.trim();
-
-  if (!apiKey) {
-    throw new Error('RESEND_API_KEY is missing.');
+{
+  "name": "noteflow-server",
+  "version": "1.0.0",
+  "description": "Express REST API and Supabase backend for NoteFlow Personal Notes Manager",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.121.0",
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.5",
+    "dotenv": "^18.0.10",
+    "express": "^5.1.0",
+    "nodemailer": "^11.1.0"
+  },
+  "engines": {
+    "node": ">=22.5.0"
   }
-
-  const response = await fetch(RESEND_API_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      from: RESEND_FROM,
-      to: [to],
-      subject,
-      text,
-      html,
-    }),
-  });
-
-  const result = await response.json().catch(() => ({}));
-
-  if (!response.ok) {
-    console.error('Resend API error:', result);
-    throw new Error(
-      result.message || result.error || `Resend API failed (${response.status})`
-    );
-  }
-
-  console.log('NoteFlow email accepted by Resend:', result.id);
-
-  return result;
 }
-
-/**
- * Registration OTP email.
- */
-async function sendRegistrationOtpEmail(toEmail, recipientName, otp) {
-  const html = buildOtpEmailHtml({
-    recipientName,
-    otp,
-    badgeLabel: 'Email Verification',
-    heading: 'Welcome to NoteFlow!',
-    intro:
-      'Thank you for creating your NoteFlow account. Enter the 6-digit verification code below to verify your email address and activate your workspace.',
-  });
-
-  return sendEmail({
-    to: toEmail,
-    subject: 'Verify your NoteFlow email address',
-    text: `Welcome to NoteFlow, ${recipientName}! Your verification OTP is ${otp}. It expires in 5 minutes. Never share your OTP.`,
-    html,
-  });
-}
-
-/**
- * Password reset OTP email.
- */
-async function sendPasswordResetOtpEmail(toEmail, recipientName, otp) {
-  const html = buildOtpEmailHtml({
-    recipientName,
-    otp,
-    badgeLabel: 'Password Reset',
-    heading: 'Reset Your Password',
-    intro:
-      'We received a request to reset your NoteFlow password. Enter the 6-digit code below to verify your identity.',
-  });
-
-  return sendEmail({
-    to: toEmail,
-    subject: 'NoteFlow Password Reset Verification Code',
-    text: `Your NoteFlow password reset OTP is ${otp}. It expires in 5 minutes. Never share your OTP.`,
-    html,
-  });
-}
-
-module.exports = {
-  isSmtpConfigured,
-  sendRegistrationOtpEmail,
-  sendPasswordResetOtpEmail,
-};
