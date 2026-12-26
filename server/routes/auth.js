@@ -1,9 +1,10 @@
+
 const express = require('express');
 const bcrypt = require('bcryptjs');
-const db = require('../database/db');
-const { cleanupExpiredAuthRecords } = require('../database/db');
+const supabase = require('../database/supabase');
 const { requireAuth } = require('../middleware/auth');
 const { createRateLimiter } = require('../middleware/rateLimit');
+
 const {
   SESSION_COOKIE_NAME,
   SESSION_DURATION_MS,
@@ -24,6 +25,7 @@ const {
   isValidEmail,
   validatePassword,
 } = require('../utils/security');
+
 const {
   isSmtpConfigured,
   sendRegistrationOtpEmail,
@@ -32,7 +34,6 @@ const {
 
 const router = express.Router();
 
-// Rate limiters for auth and OTP endpoints
 const otpRequestLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000,
   maxRequests: 10,
@@ -51,19 +52,43 @@ const loginLimiter = createRateLimiter({
   message: 'Too many login attempts. Please wait a few minutes and try again.',
 });
 
-// Track forgot-password resend cooldown uniformly for both registered and unregistered emails
-// so cooldown timing never leaks whether an account exists.
 const forgotCooldowns = new Map();
 
-function createSessionForUser(res, userId) {
+async function cleanupExpiredAuthRecords() {
+  const now = Date.now();
+
+  const tasks = [
+    supabase.from('sessions').delete().lte('expires_at', now),
+    supabase.from('pending_registrations').delete().lte('expires_at', now),
+    supabase.from('email_otps').delete().or(
+      `expires_at.lte.${now},and(used_at.not.is.null,used_at.lte.${now - 600000})`
+    ),
+    supabase.from('password_reset_otps').delete().or(
+      `and(expires_at.lte.${now},or(reset_token_expires_at.is.null,reset_token_expires_at.lte.${now}))`
+    ),
+  ];
+
+  const results = await Promise.all(tasks);
+
+  for (const result of results) {
+    if (result.error) throw result.error;
+  }
+}
+
+async function createSessionForUser(res, userId) {
   const rawToken = generateOpaqueToken();
   const tokenHash = sha256(rawToken);
   const expiresAt = Date.now() + SESSION_DURATION_MS;
 
-  db.prepare(
-    `INSERT INTO sessions (user_id, token_hash, expires_at)
-     VALUES (?, ?, ?)`
-  ).run(userId, tokenHash, expiresAt);
+  const { error } = await supabase
+    .from('sessions')
+    .insert({
+      user_id: userId,
+      token_hash: tokenHash,
+      expires_at: expiresAt,
+    });
+
+  if (error) throw error;
 
   setSessionCookie(res, rawToken);
 }
@@ -77,33 +102,43 @@ function smtpNotConfiguredResponse(res) {
 
 function getRemainingCooldownSeconds(lastSentAt) {
   if (!lastSentAt) return 0;
-  const elapsed = Date.now() - lastSentAt;
+
+  const elapsed = Date.now() - Number(lastSentAt);
+
   if (elapsed >= RESEND_COOLDOWN_MS) return 0;
+
   return Math.ceil((RESEND_COOLDOWN_MS - elapsed) / 1000);
+}
+
+function sendDatabaseError(next, error) {
+  next(error);
 }
 
 /**
  * POST /api/auth/register
- * Step 1 of signup: validate inputs, hash password, send 6-digit OTP via SMTP,
- * and store temporary pending registration (NO active user created yet).
  */
 router.post('/register', otpRequestLimiter, async (req, res, next) => {
   try {
-    cleanupExpiredAuthRecords();
+    await cleanupExpiredAuthRecords();
 
     const { name, email: rawEmail, password, confirmPassword } = req.body || {};
     const cleanName = typeof name === 'string' ? name.trim() : '';
     const email = normalizeEmail(rawEmail);
 
     if (cleanName.length < 2 || cleanName.length > 80) {
-      return res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
+      return res.status(400).json({
+        error: 'Full name must be between 2 and 80 characters.',
+      });
     }
 
     if (!isValidEmail(email)) {
-      return res.status(400).json({ error: 'Please enter a valid email address.' });
+      return res.status(400).json({
+        error: 'Please enter a valid email address.',
+      });
     }
 
     const passwordError = validatePassword(password);
+
     if (passwordError) {
       return res.status(400).json({ error: passwordError });
     }
@@ -112,29 +147,37 @@ router.post('/register', otpRequestLimiter, async (req, res, next) => {
       return res.status(400).json({ error: 'Passwords do not match.' });
     }
 
-    // Enforce unique verified email addresses
-    const existingUser = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+    const { data: existingUser, error: userError } = await supabase
+      .from('users')
+      .select('id')
+      .eq('email', email)
+      .maybeSingle();
+
+    if (userError) throw userError;
+
     if (existingUser) {
       return res.status(409).json({
         error: 'An account with this email already exists. Please log in instead.',
       });
     }
 
-    // Refuse to fake email delivery if SMTP credentials are missing
     if (!isSmtpConfigured()) {
       return smtpNotConfiguredResponse(res);
     }
 
-    // Enforce 60-second resend cooldown
-    const latestOtp = db
-      .prepare(
-        `SELECT last_sent_at FROM email_otps
-         WHERE email = ? AND purpose = 'registration'
-         ORDER BY id DESC LIMIT 1`
-      )
-      .get(email);
+    const { data: latestOtp, error: otpLookupError } = await supabase
+      .from('email_otps')
+      .select('last_sent_at')
+      .eq('email', email)
+      .eq('purpose', 'registration')
+      .order('id', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (otpLookupError) throw otpLookupError;
 
     const retryAfterSeconds = getRemainingCooldownSeconds(latestOtp?.last_sent_at);
+
     if (retryAfterSeconds > 0) {
       return res.status(429).json({
         error: `Please wait ${retryAfterSeconds} seconds before requesting a new verification code.`,
@@ -142,45 +185,75 @@ router.post('/register', otpRequestLimiter, async (req, res, next) => {
       });
     }
 
-    // Hash password BEFORE storing even in the temporary pending registration table
     const passwordHash = await bcrypt.hash(password, 10);
     const otp = generateOtp();
     const { hash: otpHash, salt: otpSalt } = hashOtp(otp);
 
-    // Send real email first so failed SMTP calls do not leave stale OTPs behind
     try {
       await sendRegistrationOtpEmail(email, cleanName, otp);
     } catch (emailErr) {
       console.error('Registration email delivery failed:', emailErr.message);
+
       return res.status(502).json({
-        error:
-          'Failed to send verification email. Please verify the SMTP settings in server/.env and try again.',
+        error: 'Failed to send verification email. Please verify the SMTP settings and try again.',
       });
     }
 
     const now = Date.now();
-    const pendingExpiresAt = now + PENDING_REGISTRATION_EXPIRY_MS;
-    const otpExpiresAt = now + OTP_EXPIRY_MS;
 
-    // Save or refresh pending registration
-    db.prepare(
-      `INSERT INTO pending_registrations (name, email, password_hash, expires_at, updated_at)
-       VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-       ON CONFLICT(email) DO UPDATE SET
-         name = excluded.name,
-         password_hash = excluded.password_hash,
-         expires_at = excluded.expires_at,
-         updated_at = CURRENT_TIMESTAMP`
-    ).run(cleanName, email, passwordHash, pendingExpiresAt);
+    const { data: pending, error: pendingLookupError } = await supabase
+      .from('pending_registrations')
+      .select('id')
+      .eq('email', email)
+      .maybeSingle();
 
-    // Invalidate all previous registration OTPs for this email
-    db.prepare("DELETE FROM email_otps WHERE email = ? AND purpose = 'registration'").run(email);
+    if (pendingLookupError) throw pendingLookupError;
 
-    // Store ONLY the scrypt hash and salt of the new OTP
-    db.prepare(
-      `INSERT INTO email_otps (email, purpose, otp_hash, otp_salt, attempts, max_attempts, expires_at, last_sent_at)
-       VALUES (?, 'registration', ?, ?, 0, ?, ?, ?)`
-    ).run(email, otpHash, otpSalt, MAX_OTP_ATTEMPTS, otpExpiresAt, now);
+    const pendingValues = {
+      name: cleanName,
+      email,
+      password_hash: passwordHash,
+      expires_at: now + PENDING_REGISTRATION_EXPIRY_MS,
+      updated_at: new Date().toISOString(),
+    };
+
+    let pendingResult;
+
+    if (pending) {
+      pendingResult = await supabase
+        .from('pending_registrations')
+        .update(pendingValues)
+        .eq('id', pending.id);
+    } else {
+      pendingResult = await supabase
+        .from('pending_registrations')
+        .insert(pendingValues);
+    }
+
+    if (pendingResult.error) throw pendingResult.error;
+
+    const { error: deleteOtpError } = await supabase
+      .from('email_otps')
+      .delete()
+      .eq('email', email)
+      .eq('purpose', 'registration');
+
+    if (deleteOtpError) throw deleteOtpError;
+
+    const { error: insertOtpError } = await supabase
+      .from('email_otps')
+      .insert({
+        email,
+        purpose: 'registration',
+        otp_hash: otpHash,
+        otp_salt: otpSalt,
+        attempts: 0,
+        max_attempts: MAX_OTP_ATTEMPTS,
+        expires_at: now + OTP_EXPIRY_MS,
+        last_sent_at: now,
+      });
+
+    if (insertOtpError) throw insertOtpError;
 
     res.status(200).json({
       message: `Verification code sent to ${email}. It expires in 5 minutes.`,
@@ -195,22 +268,28 @@ router.post('/register', otpRequestLimiter, async (req, res, next) => {
 
 /**
  * POST /api/auth/resend-registration-otp
- * Resend a fresh 6-digit OTP for an existing pending registration (60s cooldown).
  */
 router.post('/resend-registration-otp', otpRequestLimiter, async (req, res, next) => {
   try {
-    cleanupExpiredAuthRecords();
+    await cleanupExpiredAuthRecords();
 
     const email = normalizeEmail(req.body?.email);
+
     if (!isValidEmail(email)) {
-      return res.status(400).json({ error: 'Please provide a valid email address.' });
+      return res.status(400).json({
+        error: 'Please provide a valid email address.',
+      });
     }
 
-    const pending = db
-      .prepare('SELECT id, name, email, expires_at FROM pending_registrations WHERE email = ?')
-      .get(email);
+    const { data: pending, error: pendingError } = await supabase
+      .from('pending_registrations')
+      .select('id, name, email, expires_at')
+      .eq('email', email)
+      .maybeSingle();
 
-    if (!pending || pending.expires_at <= Date.now()) {
+    if (pendingError) throw pendingError;
+
+    if (!pending || Number(pending.expires_at) <= Date.now()) {
       return res.status(400).json({
         error: 'Your pending registration has expired or was not found. Please sign up again.',
       });
@@ -220,15 +299,19 @@ router.post('/resend-registration-otp', otpRequestLimiter, async (req, res, next
       return smtpNotConfiguredResponse(res);
     }
 
-    const latestOtp = db
-      .prepare(
-        `SELECT last_sent_at FROM email_otps
-         WHERE email = ? AND purpose = 'registration'
-         ORDER BY id DESC LIMIT 1`
-      )
-      .get(email);
+    const { data: latestOtp, error: otpLookupError } = await supabase
+      .from('email_otps')
+      .select('last_sent_at')
+      .eq('email', email)
+      .eq('purpose', 'registration')
+      .order('id', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (otpLookupError) throw otpLookupError;
 
     const retryAfterSeconds = getRemainingCooldownSeconds(latestOtp?.last_sent_at);
+
     if (retryAfterSeconds > 0) {
       return res.status(429).json({
         error: `Please wait ${retryAfterSeconds} seconds before resending the OTP.`,
@@ -243,25 +326,46 @@ router.post('/resend-registration-otp', otpRequestLimiter, async (req, res, next
       await sendRegistrationOtpEmail(email, pending.name, otp);
     } catch (emailErr) {
       console.error('Resend registration email failed:', emailErr.message);
+
       return res.status(502).json({
         error: 'Failed to resend verification email. Please check SMTP configuration and try again.',
       });
     }
 
     const now = Date.now();
-    const pendingExpiresAt = now + PENDING_REGISTRATION_EXPIRY_MS;
-    const otpExpiresAt = now + OTP_EXPIRY_MS;
 
-    // Extend pending registration expiry and invalidate previous OTPs
-    db.prepare(
-      'UPDATE pending_registrations SET expires_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
-    ).run(pendingExpiresAt, pending.id);
-    db.prepare("DELETE FROM email_otps WHERE email = ? AND purpose = 'registration'").run(email);
+    const { error: updatePendingError } = await supabase
+      .from('pending_registrations')
+      .update({
+        expires_at: now + PENDING_REGISTRATION_EXPIRY_MS,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', pending.id);
 
-    db.prepare(
-      `INSERT INTO email_otps (email, purpose, otp_hash, otp_salt, attempts, max_attempts, expires_at, last_sent_at)
-       VALUES (?, 'registration', ?, ?, 0, ?, ?, ?)`
-    ).run(email, otpHash, otpSalt, MAX_OTP_ATTEMPTS, otpExpiresAt, now);
+    if (updatePendingError) throw updatePendingError;
+
+    const { error: deleteOtpError } = await supabase
+      .from('email_otps')
+      .delete()
+      .eq('email', email)
+      .eq('purpose', 'registration');
+
+    if (deleteOtpError) throw deleteOtpError;
+
+    const { error: insertOtpError } = await supabase
+      .from('email_otps')
+      .insert({
+        email,
+        purpose: 'registration',
+        otp_hash: otpHash,
+        otp_salt: otpSalt,
+        attempts: 0,
+        max_attempts: MAX_OTP_ATTEMPTS,
+        expires_at: now + OTP_EXPIRY_MS,
+        last_sent_at: now,
+      });
+
+    if (insertOtpError) throw insertOtpError;
 
     res.status(200).json({
       message: `A new verification code has been sent to ${email}.`,
@@ -276,44 +380,51 @@ router.post('/resend-registration-otp', otpRequestLimiter, async (req, res, next
 
 /**
  * POST /api/auth/verify-registration-otp
- * Verify the 6-digit registration OTP, create the active user account in SQLite,
- * delete pending/OTP records, and establish an authenticated session.
  */
-router.post('/verify-registration-otp', otpVerifyLimiter, (req, res, next) => {
+router.post('/verify-registration-otp', otpVerifyLimiter, async (req, res, next) => {
   try {
-    cleanupExpiredAuthRecords();
+    await cleanupExpiredAuthRecords();
 
     const email = normalizeEmail(req.body?.email);
     const otp = typeof req.body?.otp === 'string' ? req.body.otp.trim() : '';
 
     if (!isValidEmail(email)) {
-      return res.status(400).json({ error: 'Please provide a valid email address.' });
+      return res.status(400).json({
+        error: 'Please provide a valid email address.',
+      });
     }
 
     if (!/^\d{6}$/.test(otp)) {
-      return res.status(400).json({ error: 'Please enter the exact 6-digit verification code.' });
+      return res.status(400).json({
+        error: 'Please enter the exact 6-digit verification code.',
+      });
     }
 
-    const pending = db
-      .prepare(
-        'SELECT id, name, email, password_hash, expires_at FROM pending_registrations WHERE email = ?'
-      )
-      .get(email);
+    const { data: pending, error: pendingError } = await supabase
+      .from('pending_registrations')
+      .select('id, name, email, password_hash, expires_at')
+      .eq('email', email)
+      .maybeSingle();
 
-    if (!pending || pending.expires_at <= Date.now()) {
+    if (pendingError) throw pendingError;
+
+    if (!pending || Number(pending.expires_at) <= Date.now()) {
       return res.status(400).json({
         error: 'No active pending registration found for this email. Please sign up again.',
       });
     }
 
-    const otpRecord = db
-      .prepare(
-        `SELECT id, otp_hash, otp_salt, attempts, max_attempts, expires_at, used_at
-         FROM email_otps
-         WHERE email = ? AND purpose = 'registration' AND used_at IS NULL
-         ORDER BY id DESC LIMIT 1`
-      )
-      .get(email);
+    const { data: otpRecord, error: otpError } = await supabase
+      .from('email_otps')
+      .select('id, otp_hash, otp_salt, attempts, max_attempts, expires_at, used_at')
+      .eq('email', email)
+      .eq('purpose', 'registration')
+      .is('used_at', null)
+      .order('id', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (otpError) throw otpError;
 
     if (!otpRecord) {
       return res.status(400).json({
@@ -322,72 +433,106 @@ router.post('/verify-registration-otp', otpVerifyLimiter, (req, res, next) => {
     }
 
     const now = Date.now();
-    if (otpRecord.expires_at <= now) {
-      db.prepare('UPDATE email_otps SET used_at = ? WHERE id = ?').run(now, otpRecord.id);
+
+    if (Number(otpRecord.expires_at) <= now) {
+      const { error } = await supabase
+        .from('email_otps')
+        .update({ used_at: now })
+        .eq('id', otpRecord.id);
+
+      if (error) throw error;
+
       return res.status(400).json({
         error: 'Your verification code has expired. Please request a new OTP.',
       });
     }
 
     if (otpRecord.attempts >= otpRecord.max_attempts) {
-      db.prepare('UPDATE email_otps SET used_at = ? WHERE id = ?').run(now, otpRecord.id);
+      const { error } = await supabase
+        .from('email_otps')
+        .update({ used_at: now })
+        .eq('id', otpRecord.id);
+
+      if (error) throw error;
+
       return res.status(429).json({
         error: 'Maximum incorrect attempts reached (5). Please request a new OTP.',
       });
     }
 
     const isMatch = verifyOtpHash(otp, otpRecord.otp_hash, otpRecord.otp_salt);
+
     if (!isMatch) {
       const nextAttempts = otpRecord.attempts + 1;
       const remaining = Math.max(0, otpRecord.max_attempts - nextAttempts);
 
+      const { error } = await supabase
+        .from('email_otps')
+        .update({
+          attempts: nextAttempts,
+          ...(nextAttempts >= otpRecord.max_attempts ? { used_at: now } : {}),
+        })
+        .eq('id', otpRecord.id);
+
+      if (error) throw error;
+
       if (nextAttempts >= otpRecord.max_attempts) {
-        db.prepare('UPDATE email_otps SET attempts = ?, used_at = ? WHERE id = ?').run(
-          nextAttempts,
-          now,
-          otpRecord.id
-        );
         return res.status(429).json({
           error: 'Maximum incorrect attempts reached (5). This OTP is now invalid. Please request a new one.',
         });
       }
 
-      db.prepare('UPDATE email_otps SET attempts = ? WHERE id = ?').run(nextAttempts, otpRecord.id);
       return res.status(400).json({
-        error: `Incorrect verification code. ${remaining} ${
-          remaining === 1 ? 'attempt' : 'attempts'
-        } remaining.`,
+        error: `Incorrect verification code. ${remaining} ${remaining === 1 ? 'attempt' : 'attempts'} remaining.`,
       });
     }
 
-    // Double-check unique email constraint before inserting verified account
-    const existingUser = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+    const { data: existingUser, error: existingUserError } = await supabase
+      .from('users')
+      .select('id')
+      .eq('email', email)
+      .maybeSingle();
+
+    if (existingUserError) throw existingUserError;
+
     if (existingUser) {
-      db.prepare('DELETE FROM pending_registrations WHERE id = ?').run(pending.id);
-      db.prepare("DELETE FROM email_otps WHERE email = ? AND purpose = 'registration'").run(email);
+      await supabase.from('pending_registrations').delete().eq('id', pending.id);
+      await supabase.from('email_otps').delete().eq('email', email);
+
       return res.status(409).json({
         error: 'An account with this email already exists. Please log in instead.',
       });
     }
 
-    // Create the verified user account
-    const insertResult = db
-      .prepare(
-        `INSERT INTO users (name, email, password_hash, email_verified)
-         VALUES (?, ?, ?, 1)`
-      )
-      .run(pending.name, pending.email, pending.password_hash);
+    const { data: newUser, error: createUserError } = await supabase
+      .from('users')
+      .insert({
+        name: pending.name,
+        email: pending.email,
+        password_hash: pending.password_hash,
+        email_verified: 1,
+      })
+      .select('id, name, email, created_at')
+      .single();
 
-    const newUser = db
-      .prepare('SELECT id, name, email, created_at FROM users WHERE id = ?')
-      .get(insertResult.lastInsertRowid);
+    if (createUserError) throw createUserError;
 
-    // Prevent OTP reuse and clean up temporary pending registration data
-    db.prepare('DELETE FROM pending_registrations WHERE id = ?').run(pending.id);
-    db.prepare("DELETE FROM email_otps WHERE email = ? AND purpose = 'registration'").run(email);
+    const { error: deletePendingError } = await supabase
+      .from('pending_registrations')
+      .delete()
+      .eq('id', pending.id);
 
-    // Create authenticated session immediately and set HttpOnly cookie
-    createSessionForUser(res, newUser.id);
+    if (deletePendingError) throw deletePendingError;
+
+    const { error: deleteOtpError } = await supabase
+      .from('email_otps')
+      .delete()
+      .eq('email', email)
+      .eq('purpose', 'registration');
+
+    if (deleteOtpError) throw deleteOtpError;
+
+    await createSessionForUser(res, newUser.id);
 
     res.status(201).json({
       message: 'Email verified and account created successfully!',
@@ -400,33 +545,43 @@ router.post('/verify-registration-otp', otpVerifyLimiter, (req, res, next) => {
 
 /**
  * POST /api/auth/login
- * Authenticate an existing verified user and issue a session cookie.
  */
 router.post('/login', loginLimiter, async (req, res, next) => {
   try {
-    cleanupExpiredAuthRecords();
+    await cleanupExpiredAuthRecords();
 
     const email = normalizeEmail(req.body?.email);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
     if (!isValidEmail(email) || !password) {
-      return res.status(400).json({ error: 'Please enter both your email and password.' });
+      return res.status(400).json({
+        error: 'Please enter both your email and password.',
+      });
     }
 
-    const user = db
-      .prepare('SELECT id, name, email, password_hash, email_verified, created_at FROM users WHERE email = ?')
-      .get(email);
+    const { data: user, error } = await supabase
+      .from('users')
+      .select('id, name, email, password_hash, email_verified, created_at')
+      .eq('email', email)
+      .maybeSingle();
+
+    if (error) throw error;
 
     if (!user) {
-      return res.status(401).json({ error: 'Invalid email or password.' });
+      return res.status(401).json({
+        error: 'Invalid email or password.',
+      });
     }
 
     const isPasswordValid = await bcrypt.compare(password, user.password_hash);
+
     if (!isPasswordValid) {
-      return res.status(401).json({ error: 'Invalid email or password.' });
+      return res.status(401).json({
+        error: 'Invalid email or password.',
+      });
     }
 
-    createSessionForUser(res, user.id);
+    await createSessionForUser(res, user.id);
 
     res.status(200).json({
       message: 'Logged in successfully.',
@@ -444,24 +599,35 @@ router.post('/login', loginLimiter, async (req, res, next) => {
 
 /**
  * POST /api/auth/logout
- * Delete the current session from SQLite and clear the session cookie.
  */
-router.post('/logout', (req, res) => {
-  const cookies = parseCookies(req.headers.cookie);
-  const rawToken = cookies[SESSION_COOKIE_NAME];
+router.post('/logout', async (req, res, next) => {
+  try {
+    const cookies = parseCookies(req.headers.cookie);
+    const rawToken = cookies[SESSION_COOKIE_NAME];
 
-  if (rawToken) {
-    const tokenHash = sha256(rawToken);
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+    if (rawToken) {
+      const tokenHash = sha256(rawToken);
+
+      const { error } = await supabase
+        .from('sessions')
+        .delete()
+        .eq('token_hash', tokenHash);
+
+      if (error) throw error;
+    }
+
+    clearSessionCookie(res);
+
+    res.status(200).json({
+      message: 'Logged out successfully.',
+    });
+  } catch (err) {
+    next(err);
   }
-
-  clearSessionCookie(res);
-  res.status(200).json({ message: 'Logged out successfully.' });
 });
 
 /**
  * GET /api/auth/me
- * Return the currently authenticated user.
  */
 router.get('/me', requireAuth, (req, res) => {
   res.status(200).json({ user: req.user });
@@ -469,27 +635,27 @@ router.get('/me', requireAuth, (req, res) => {
 
 /**
  * POST /api/auth/forgot-password
- * Send a 6-digit password reset OTP via SMTP.
- * Uses a generic response so callers cannot discover whether an email is registered.
  */
 router.post('/forgot-password', otpRequestLimiter, async (req, res, next) => {
   try {
-    cleanupExpiredAuthRecords();
+    await cleanupExpiredAuthRecords();
 
     const email = normalizeEmail(req.body?.email);
+
     if (!isValidEmail(email)) {
-      return res.status(400).json({ error: 'Please enter a valid email address.' });
+      return res.status(400).json({
+        error: 'Please enter a valid email address.',
+      });
     }
 
-    // Refuse to fake email delivery if SMTP credentials are missing
     if (!isSmtpConfigured()) {
       return smtpNotConfiguredResponse(res);
     }
 
-    // Enforce 60s cooldown uniformly regardless of whether the account exists
     const emailKey = sha256(email);
     const lastSent = forgotCooldowns.get(emailKey);
     const retryAfterSeconds = getRemainingCooldownSeconds(lastSent);
+
     if (retryAfterSeconds > 0) {
       return res.status(429).json({
         error: `Please wait ${retryAfterSeconds} seconds before requesting another reset code.`,
@@ -497,7 +663,14 @@ router.post('/forgot-password', otpRequestLimiter, async (req, res, next) => {
       });
     }
 
-    const user = db.prepare('SELECT id, name, email FROM users WHERE email = ?').get(email);
+    const { data: user, error: userError } = await supabase
+      .from('users')
+      .select('id, name, email')
+      .eq('email', email)
+      .maybeSingle();
+
+    if (userError) throw userError;
+
     const now = Date.now();
 
     if (user) {
@@ -508,33 +681,45 @@ router.post('/forgot-password', otpRequestLimiter, async (req, res, next) => {
         await sendPasswordResetOtpEmail(user.email, user.name, otp);
       } catch (emailErr) {
         console.error('Password reset email delivery failed:', emailErr.message);
+
         return res.status(502).json({
-          error:
-            'Failed to send password reset email. Please verify the SMTP settings in server/.env and try again.',
+          error: 'Failed to send password reset email. Please verify the SMTP settings and try again.',
         });
       }
 
-      // Invalidate any previous reset OTPs/tokens for this user
-      db.prepare('DELETE FROM password_reset_otps WHERE user_id = ?').run(user.id);
+      const { error: deleteError } = await supabase
+        .from('password_reset_otps')
+        .delete()
+        .eq('user_id', user.id);
 
-      db.prepare(
-        `INSERT INTO password_reset_otps (user_id, email, otp_hash, otp_salt, attempts, max_attempts, expires_at, last_sent_at)
-         VALUES (?, ?, ?, ?, 0, ?, ?, ?)`
-      ).run(user.id, user.email, otpHash, otpSalt, MAX_OTP_ATTEMPTS, now + OTP_EXPIRY_MS, now);
+      if (deleteError) throw deleteError;
+
+      const { error: insertError } = await supabase
+        .from('password_reset_otps')
+        .insert({
+          user_id: user.id,
+          email: user.email,
+          otp_hash: otpHash,
+          otp_salt: otpSalt,
+          attempts: 0,
+          max_attempts: MAX_OTP_ATTEMPTS,
+          expires_at: now + OTP_EXPIRY_MS,
+          last_sent_at: now,
+        });
+
+      if (insertError) throw insertError;
     }
 
     forgotCooldowns.set(emailKey, now);
 
-    // Prune stale cooldown entries occasionally
-    for (const [k, ts] of forgotCooldowns.entries()) {
-      if (now - ts > RESEND_COOLDOWN_MS * 5) {
-        forgotCooldowns.delete(k);
+    for (const [key, timestamp] of forgotCooldowns.entries()) {
+      if (now - timestamp > RESEND_COOLDOWN_MS * 5) {
+        forgotCooldowns.delete(key);
       }
     }
 
     res.status(200).json({
-      message:
-        'If an account is registered with that email address, we have sent a 6-digit password reset code.',
+      message: 'If an account is registered with that email address, we have sent a 6-digit password reset code.',
       email,
       expiresInSeconds: Math.floor(OTP_EXPIRY_MS / 1000),
       cooldownSeconds: Math.floor(RESEND_COOLDOWN_MS / 1000),
@@ -546,31 +731,36 @@ router.post('/forgot-password', otpRequestLimiter, async (req, res, next) => {
 
 /**
  * POST /api/auth/verify-reset-otp
- * Verify the 6-digit password reset OTP and issue a short-lived one-time reset token.
  */
-router.post('/verify-reset-otp', otpVerifyLimiter, (req, res, next) => {
+router.post('/verify-reset-otp', otpVerifyLimiter, async (req, res, next) => {
   try {
-    cleanupExpiredAuthRecords();
+    await cleanupExpiredAuthRecords();
 
     const email = normalizeEmail(req.body?.email);
     const otp = typeof req.body?.otp === 'string' ? req.body.otp.trim() : '';
 
     if (!isValidEmail(email)) {
-      return res.status(400).json({ error: 'Please provide a valid email address.' });
+      return res.status(400).json({
+        error: 'Please provide a valid email address.',
+      });
     }
 
     if (!/^\d{6}$/.test(otp)) {
-      return res.status(400).json({ error: 'Please enter the exact 6-digit verification code.' });
+      return res.status(400).json({
+        error: 'Please enter the exact 6-digit verification code.',
+      });
     }
 
-    const record = db
-      .prepare(
-        `SELECT id, user_id, otp_hash, otp_salt, attempts, max_attempts, expires_at, used_at
-         FROM password_reset_otps
-         WHERE email = ? AND used_at IS NULL
-         ORDER BY id DESC LIMIT 1`
-      )
-      .get(email);
+    const { data: record, error: lookupError } = await supabase
+      .from('password_reset_otps')
+      .select('id, user_id, otp_hash, otp_salt, attempts, max_attempts, expires_at, used_at')
+      .eq('email', email)
+      .is('used_at', null)
+      .order('id', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (lookupError) throw lookupError;
 
     if (!record) {
       return res.status(400).json({
@@ -579,57 +769,74 @@ router.post('/verify-reset-otp', otpVerifyLimiter, (req, res, next) => {
     }
 
     const now = Date.now();
-    if (record.expires_at <= now) {
-      db.prepare('UPDATE password_reset_otps SET used_at = ? WHERE id = ?').run(now, record.id);
+
+    if (Number(record.expires_at) <= now) {
+      const { error } = await supabase
+        .from('password_reset_otps')
+        .update({ used_at: now })
+        .eq('id', record.id);
+
+      if (error) throw error;
+
       return res.status(400).json({
         error: 'Your reset code has expired. Please request a new OTP.',
       });
     }
 
     if (record.attempts >= record.max_attempts) {
-      db.prepare('UPDATE password_reset_otps SET used_at = ? WHERE id = ?').run(now, record.id);
+      const { error } = await supabase
+        .from('password_reset_otps')
+        .update({ used_at: now })
+        .eq('id', record.id);
+
+      if (error) throw error;
+
       return res.status(429).json({
         error: 'Maximum incorrect attempts reached (5). Please request a new OTP.',
       });
     }
 
     const isMatch = verifyOtpHash(otp, record.otp_hash, record.otp_salt);
+
     if (!isMatch) {
       const nextAttempts = record.attempts + 1;
       const remaining = Math.max(0, record.max_attempts - nextAttempts);
 
+      const { error } = await supabase
+        .from('password_reset_otps')
+        .update({
+          attempts: nextAttempts,
+          ...(nextAttempts >= record.max_attempts ? { used_at: now } : {}),
+        })
+        .eq('id', record.id);
+
+      if (error) throw error;
+
       if (nextAttempts >= record.max_attempts) {
-        db.prepare('UPDATE password_reset_otps SET attempts = ?, used_at = ? WHERE id = ?').run(
-          nextAttempts,
-          now,
-          record.id
-        );
         return res.status(429).json({
           error: 'Maximum incorrect attempts reached (5). This OTP is now invalid. Please request a new one.',
         });
       }
 
-      db.prepare('UPDATE password_reset_otps SET attempts = ? WHERE id = ?').run(
-        nextAttempts,
-        record.id
-      );
       return res.status(400).json({
-        error: `Incorrect verification code. ${remaining} ${
-          remaining === 1 ? 'attempt' : 'attempts'
-        } remaining.`,
+        error: `Incorrect verification code. ${remaining} ${remaining === 1 ? 'attempt' : 'attempts'} remaining.`,
       });
     }
 
-    // Invalidate OTP (prevent reuse) and issue a short-lived hashed reset token
     const resetToken = generateOpaqueToken();
     const resetTokenHash = sha256(resetToken);
     const resetTokenExpiresAt = now + RESET_TOKEN_EXPIRY_MS;
 
-    db.prepare(
-      `UPDATE password_reset_otps
-       SET used_at = ?, reset_token_hash = ?, reset_token_expires_at = ?
-       WHERE id = ?`
-    ).run(now, resetTokenHash, resetTokenExpiresAt, record.id);
+    const { error: updateError } = await supabase
+      .from('password_reset_otps')
+      .update({
+        used_at: now,
+        reset_token_hash: resetTokenHash,
+        reset_token_expires_at: resetTokenExpiresAt,
+      })
+      .eq('id', record.id);
+
+    if (updateError) throw updateError;
 
     res.status(200).json({
       message: 'Verification successful. Please choose a new password.',
@@ -642,12 +849,10 @@ router.post('/verify-reset-otp', otpVerifyLimiter, (req, res, next) => {
 
 /**
  * POST /api/auth/reset-password
- * Update the user's password using a valid verified resetToken, invalidate all reset records,
- * and revoke all existing login sessions for that user.
  */
 router.post('/reset-password', otpVerifyLimiter, async (req, res, next) => {
   try {
-    cleanupExpiredAuthRecords();
+    await cleanupExpiredAuthRecords();
 
     const { resetToken, password, confirmPassword } = req.body || {};
 
@@ -658,6 +863,7 @@ router.post('/reset-password', otpVerifyLimiter, async (req, res, next) => {
     }
 
     const passwordError = validatePassword(password);
+
     if (passwordError) {
       return res.status(400).json({ error: passwordError });
     }
@@ -669,15 +875,19 @@ router.post('/reset-password', otpVerifyLimiter, async (req, res, next) => {
     const tokenHash = sha256(resetToken.trim());
     const now = Date.now();
 
-    const resetRecord = db
-      .prepare(
-        `SELECT id, user_id, reset_token_expires_at
-         FROM password_reset_otps
-         WHERE reset_token_hash = ?`
-      )
-      .get(tokenHash);
+    const { data: resetRecord, error: lookupError } = await supabase
+      .from('password_reset_otps')
+      .select('id, user_id, reset_token_expires_at')
+      .eq('reset_token_hash', tokenHash)
+      .maybeSingle();
 
-    if (!resetRecord || !resetRecord.reset_token_expires_at || resetRecord.reset_token_expires_at <= now) {
+    if (lookupError) throw lookupError;
+
+    if (
+      !resetRecord ||
+      !resetRecord.reset_token_expires_at ||
+      Number(resetRecord.reset_token_expires_at) <= now
+    ) {
       return res.status(400).json({
         error: 'Your password reset session has expired or is invalid. Please request a new OTP.',
       });
@@ -685,16 +895,30 @@ router.post('/reset-password', otpVerifyLimiter, async (req, res, next) => {
 
     const newPasswordHash = await bcrypt.hash(password, 10);
 
-    // Update user password
-    db.prepare(
-      'UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
-    ).run(newPasswordHash, resetRecord.user_id);
+    const { error: updateUserError } = await supabase
+      .from('users')
+      .update({
+        password_hash: newPasswordHash,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', resetRecord.user_id);
 
-    // Invalidate all OTPs and reset tokens for this user
-    db.prepare('DELETE FROM password_reset_otps WHERE user_id = ?').run(resetRecord.user_id);
+    if (updateUserError) throw updateUserError;
 
-    // Invalidate all existing login sessions for this user
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(resetRecord.user_id);
+    const { error: deleteOtpError } = await supabase
+      .from('password_reset_otps')
+      .delete()
+      .eq('user_id', resetRecord.user_id);
+
+    if (deleteOtpError) throw deleteOtpError;
+
+    const { error: deleteSessionsError } = await supabase
+      .from('sessions')
+      .delete()
+      .eq('user_id', resetRecord.user_id);
+
+    if (deleteSessionsError) throw deleteSessionsError;
+
     clearSessionCookie(res);
 
     res.status(200).json({

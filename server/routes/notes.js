@@ -1,26 +1,19 @@
+
 const express = require('express');
-const db = require('../database/db');
+const supabase = require('../database/supabase');
 const { requireAuth } = require('../middleware/auth');
 
 const router = express.Router();
 
-// Protect every notes endpoint so users can only access their own notes
 router.use(requireAuth);
 
-/**
- * Helper: parse and validate a note ID from route params.
- */
 function parseNoteId(rawId) {
-  if (!/^\d+$/.test(rawId)) {
-    return null;
-  }
+  if (!/^\d+$/.test(rawId)) return null;
+
   const id = Number(rawId);
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-/**
- * Helper: validate and normalize title and content from request body.
- */
 function validateNotePayload(body) {
   if (!body || typeof body !== 'object') {
     return { error: 'Request body must be valid JSON with title and content.' };
@@ -28,11 +21,11 @@ function validateNotePayload(body) {
 
   const { title, content } = body;
 
-  if (typeof title !== 'string' || title.trim().length === 0) {
+  if (typeof title !== 'string' || !title.trim()) {
     return { error: 'Title is required and cannot be empty.' };
   }
 
-  if (typeof content !== 'string' || content.trim().length === 0) {
+  if (typeof content !== 'string' || !content.trim()) {
     return { error: 'Content is required and cannot be empty.' };
   }
 
@@ -50,20 +43,26 @@ function validateNotePayload(body) {
   return { title: trimmedTitle, content: trimmedContent };
 }
 
+const NOTE_FIELDS = 'id, title, content, created_at, updated_at';
+
 /**
  * GET /api/notes
- * Retrieve all notes belonging to the authenticated user.
  */
-router.get('/', (req, res, next) => {
+router.get('/', async (req, res, next) => {
   try {
-    const notes = db
-      .prepare(
-        `SELECT id, title, content, created_at, updated_at
-         FROM notes
-         WHERE user_id = ?
-         ORDER BY COALESCE(updated_at, created_at) DESC, id DESC`
-      )
-      .all(req.user.id);
+    const { data, error } = await supabase
+      .from('notes')
+      .select(NOTE_FIELDS)
+      .eq('user_id', req.user.id);
+
+    if (error) throw error;
+
+    const notes = (data || []).sort((a, b) => {
+      const timeA = Date.parse(a.updated_at || a.created_at);
+      const timeB = Date.parse(b.updated_at || b.created_at);
+
+      return timeB - timeA || Number(b.id) - Number(a.id);
+    });
 
     res.status(200).json({
       notes,
@@ -76,22 +75,25 @@ router.get('/', (req, res, next) => {
 
 /**
  * GET /api/notes/:id
- * Retrieve a single note belonging to the authenticated user.
  */
-router.get('/:id', (req, res, next) => {
+router.get('/:id', async (req, res, next) => {
   try {
     const id = parseNoteId(req.params.id);
+
     if (!id) {
-      return res.status(400).json({ error: 'Invalid note ID. Please provide a positive integer.' });
+      return res.status(400).json({
+        error: 'Invalid note ID. Please provide a positive integer.',
+      });
     }
 
-    const note = db
-      .prepare(
-        `SELECT id, title, content, created_at, updated_at
-         FROM notes
-         WHERE id = ? AND user_id = ?`
-      )
-      .get(id, req.user.id);
+    const { data: note, error } = await supabase
+      .from('notes')
+      .select(NOTE_FIELDS)
+      .eq('id', id)
+      .eq('user_id', req.user.id)
+      .maybeSingle();
+
+    if (error) throw error;
 
     if (!note) {
       return res.status(404).json({ error: 'Note not found.' });
@@ -105,35 +107,32 @@ router.get('/:id', (req, res, next) => {
 
 /**
  * POST /api/notes
- * Create a new note owned by the authenticated user.
  */
-router.post('/', (req, res, next) => {
+router.post('/', async (req, res, next) => {
   try {
     const validation = validateNotePayload(req.body);
+
     if (validation.error) {
       return res.status(400).json({ error: validation.error });
     }
 
     const { title, content } = validation;
 
-    const result = db
-      .prepare(
-        `INSERT INTO notes (user_id, title, content)
-         VALUES (?, ?, ?)`
-      )
-      .run(req.user.id, title, content);
+    const { data: note, error } = await supabase
+      .from('notes')
+      .insert({
+        user_id: req.user.id,
+        title,
+        content,
+      })
+      .select(NOTE_FIELDS)
+      .single();
 
-    const newNote = db
-      .prepare(
-        `SELECT id, title, content, created_at, updated_at
-         FROM notes
-         WHERE id = ? AND user_id = ?`
-      )
-      .get(result.lastInsertRowid, req.user.id);
+    if (error) throw error;
 
     res.status(201).json({
       message: 'Note created successfully.',
-      note: newNote,
+      note,
     });
   } catch (err) {
     next(err);
@@ -142,45 +141,46 @@ router.post('/', (req, res, next) => {
 
 /**
  * PUT /api/notes/:id
- * Update an existing note owned by the authenticated user.
  */
-router.put('/:id', (req, res, next) => {
+router.put('/:id', async (req, res, next) => {
   try {
     const id = parseNoteId(req.params.id);
+
     if (!id) {
-      return res.status(400).json({ error: 'Invalid note ID. Please provide a positive integer.' });
+      return res.status(400).json({
+        error: 'Invalid note ID. Please provide a positive integer.',
+      });
     }
 
     const validation = validateNotePayload(req.body);
+
     if (validation.error) {
       return res.status(400).json({ error: validation.error });
     }
 
     const { title, content } = validation;
 
-    const result = db
-      .prepare(
-        `UPDATE notes
-         SET title = ?, content = ?, updated_at = CURRENT_TIMESTAMP
-         WHERE id = ? AND user_id = ?`
-      )
-      .run(title, content, id, req.user.id);
+    const { data: note, error } = await supabase
+      .from('notes')
+      .update({
+        title,
+        content,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id)
+      .eq('user_id', req.user.id)
+      .select(NOTE_FIELDS)
+      .maybeSingle();
 
-    if (result.changes === 0) {
+    if (error) throw error;
+
+    if (!note) {
       return res.status(404).json({ error: 'Note not found.' });
     }
 
-    const updatedNote = db
-      .prepare(
-        `SELECT id, title, content, created_at, updated_at
-         FROM notes
-         WHERE id = ? AND user_id = ?`
-      )
-      .get(id, req.user.id);
-
     res.status(200).json({
       message: 'Note updated successfully.',
-      note: updatedNote,
+      note,
     });
   } catch (err) {
     next(err);
@@ -189,20 +189,28 @@ router.put('/:id', (req, res, next) => {
 
 /**
  * DELETE /api/notes/:id
- * Delete a note owned by the authenticated user.
  */
-router.delete('/:id', (req, res, next) => {
+router.delete('/:id', async (req, res, next) => {
   try {
     const id = parseNoteId(req.params.id);
+
     if (!id) {
-      return res.status(400).json({ error: 'Invalid note ID. Please provide a positive integer.' });
+      return res.status(400).json({
+        error: 'Invalid note ID. Please provide a positive integer.',
+      });
     }
 
-    const result = db
-      .prepare('DELETE FROM notes WHERE id = ? AND user_id = ?')
-      .run(id, req.user.id);
+    const { data: deletedNote, error } = await supabase
+      .from('notes')
+      .delete()
+      .eq('id', id)
+      .eq('user_id', req.user.id)
+      .select('id')
+      .maybeSingle();
 
-    if (result.changes === 0) {
+    if (error) throw error;
+
+    if (!deletedNote) {
       return res.status(404).json({ error: 'Note not found.' });
     }
 

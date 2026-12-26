@@ -1,47 +1,71 @@
-const db = require('../database/db');
-const { SESSION_COOKIE_NAME, parseCookies, sha256, clearSessionCookie } = require('../utils/security');
 
-/**
- * Express middleware that requires a valid, unexpired session cookie.
- * Attaches the authenticated user object to req.user.
- */
-function requireAuth(req, res, next) {
-  const cookies = parseCookies(req.headers.cookie);
-  const rawToken = cookies[SESSION_COOKIE_NAME];
+const supabase = require('../database/supabase');
+const {
+  SESSION_COOKIE_NAME,
+  parseCookies,
+  sha256,
+  clearSessionCookie,
+} = require('../utils/security');
 
-  if (!rawToken) {
-    return res.status(401).json({ error: 'Authentication required. Please log in.' });
-  }
+async function requireAuth(req, res, next) {
+  try {
+    const cookies = parseCookies(req.headers.cookie);
+    const rawToken = cookies[SESSION_COOKIE_NAME];
 
-  const tokenHash = sha256(rawToken);
-  const now = Date.now();
-
-  const session = db
-    .prepare(
-      `SELECT s.id AS session_id, s.expires_at, u.id, u.name, u.email, u.created_at
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ?`
-    )
-    .get(tokenHash);
-
-  if (!session || session.expires_at <= now) {
-    if (session) {
-      db.prepare('DELETE FROM sessions WHERE id = ?').run(session.session_id);
+    if (!rawToken) {
+      return res.status(401).json({
+        error: 'Authentication required. Please log in.',
+      });
     }
-    clearSessionCookie(res);
-    return res.status(401).json({ error: 'Your session has expired. Please log in again.' });
+
+    const tokenHash = sha256(rawToken);
+    const now = Date.now();
+
+    const { data: session, error } = await supabase
+      .from('sessions')
+      .select('id, expires_at, user:users(id, name, email, created_at)')
+      .eq('token_hash', tokenHash)
+      .maybeSingle();
+
+    if (error) throw error;
+
+    if (!session || Number(session.expires_at) <= now) {
+      if (session) {
+        const { error: deleteError } = await supabase
+          .from('sessions')
+          .delete()
+          .eq('id', session.id);
+
+        if (deleteError) throw deleteError;
+      }
+
+      clearSessionCookie(res);
+
+      return res.status(401).json({
+        error: 'Your session has expired. Please log in again.',
+      });
+    }
+
+    if (!session.user) {
+      clearSessionCookie(res);
+      return res.status(401).json({
+        error: 'Your session is invalid. Please log in again.',
+      });
+    }
+
+    req.user = {
+      id: session.user.id,
+      name: session.user.name,
+      email: session.user.email,
+      created_at: session.user.created_at,
+    };
+
+    req.sessionTokenHash = tokenHash;
+
+    next();
+  } catch (err) {
+    next(err);
   }
-
-  req.user = {
-    id: session.id,
-    name: session.name,
-    email: session.email,
-    created_at: session.created_at,
-  };
-  req.sessionTokenHash = tokenHash;
-
-  next();
 }
 
 module.exports = { requireAuth };
