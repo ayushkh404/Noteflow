@@ -46,6 +46,7 @@ function buildOtpEmailHtml(recipientName, otp, purpose) {
 }
 
 async function sendEmail({ to, subject, text, html }) {
+  console.log('DEBUG Resend recipient:', JSON.stringify(to));
   const apiKey = process.env.RESEND_API_KEY?.trim();
 
   if (!apiKey) {
