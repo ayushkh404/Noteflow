@@ -79,7 +79,7 @@ function parseCookies(cookieHeader) {
 function setSessionCookie(res, rawToken) {
   res.cookie(SESSION_COOKIE_NAME, rawToken, {
     httpOnly: true,
-    sameSite: 'lax',
+    sameSite: 'none',
     secure: process.env.NODE_ENV === 'production',
     maxAge: SESSION_DURATION_MS,
     path: '/',
@@ -92,7 +92,7 @@ function setSessionCookie(res, rawToken) {
 function clearSessionCookie(res) {
   res.clearCookie(SESSION_COOKIE_NAME, {
     httpOnly: true,
-    sameSite: 'lax',
+    sameSite: 'none',
     secure: process.env.NODE_ENV === 'production',
     path: '/',
   });
