@@ -1,13 +1,15 @@
+
 /**
  * NoteFlow Email Service
- * Sends OTP emails through the Resend HTTPS API.
+ * Sends OTP emails through the Maileroo HTTPS Email API.
  */
 
-const RESEND_API_URL = 'https://api.resend.com/emails';
-const RESEND_FROM = 'NoteFlow <onboarding@resend.dev>';
+const MAILEROO_API_URL = 'https://smtp.maileroo.com/api/v2/emails';
+const MAILEROO_FROM_EMAIL = 'noteflow@01089e58dd053305.maileroo.org';
+const MAILEROO_FROM_NAME = 'NoteFlow';
 
 function isSmtpConfigured() {
-  return Boolean(process.env.RESEND_API_KEY?.trim());
+  return Boolean(process.env.MAILEROO_API_KEY?.trim());
 }
 
 function escapeHtml(text) {
@@ -46,24 +48,30 @@ function buildOtpEmailHtml(recipientName, otp, purpose) {
 }
 
 async function sendEmail({ to, subject, text, html }) {
-  console.log('DEBUG Resend recipient:', JSON.stringify(to));
-  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const apiKey = process.env.MAILEROO_API_KEY?.trim();
 
   if (!apiKey) {
-    throw new Error('RESEND_API_KEY is missing from the server environment.');
+    throw new Error('MAILEROO_API_KEY is missing from the server environment.');
   }
 
-  const response = await fetch(RESEND_API_URL, {
+  const response = await fetch(MAILEROO_API_URL, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      from: RESEND_FROM,
-      to: [to],
+      from: {
+        address: MAILEROO_FROM_EMAIL,
+        display_name: MAILEROO_FROM_NAME,
+      },
+      to: [
+        {
+          address: to,
+        },
+      ],
       subject,
-      text,
+      plain: text,
       html,
     }),
   });
@@ -71,15 +79,15 @@ async function sendEmail({ to, subject, text, html }) {
   const result = await response.json().catch(() => ({}));
 
   if (!response.ok) {
-    console.error('Resend API error:', result);
+    console.error('Maileroo API error:', result);
     throw new Error(
       result.message ||
       result.error ||
-      `Resend API request failed with status ${response.status}`
+      `Maileroo API request failed with status ${response.status}`
     );
   }
 
-  console.log('NoteFlow email accepted by Resend:', result.id);
+  console.log('NoteFlow email accepted by Maileroo.');
 
   return result;
 }
